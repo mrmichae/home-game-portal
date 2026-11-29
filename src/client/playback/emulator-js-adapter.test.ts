@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
+  EmulatorJsPlaybackAdapter,
   PlaybackExitCoordinator,
   captureEmulatorThumbnail,
   controllerMappingFor,
@@ -14,6 +15,30 @@ import {
   resolveFceummRuntimeFile,
   selectRuntimeProfile,
 } from "./emulator-js-adapter";
+
+describe("browser rewind", () => {
+  it("sends one press per hold, releases before pause, and ignores holds while paused", () => {
+    const simulateInput = vi.fn();
+    const pause = vi.fn();
+    const emulator = { rewindEnabled: true, paused: false, pause, gameManager: { simulateInput } };
+    vi.stubGlobal("window", { EJS_emulator: emulator });
+    try {
+      const adapter = new EmulatorJsPlaybackAdapter();
+      expect(adapter.setRewinding(true)).toBe(true);
+      expect(adapter.setRewinding(true)).toBe(true);
+      adapter.pause();
+      emulator.paused = true;
+      expect(adapter.setRewinding(true)).toBe(false);
+      emulator.paused = false;
+      expect(adapter.setRewinding(true)).toBe(true);
+      expect(adapter.setRewinding(false)).toBe(false);
+      expect(simulateInput.mock.calls).toEqual([[0, 28, 1], [0, 28, 0], [0, 28, 1], [0, 28, 0]]);
+      expect(simulateInput.mock.invocationCallOrder[1]).toBeLessThan(pause.mock.invocationCallOrder[0]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
 
 describe("saved-state thumbnails", () => {
   it("uses the emulator framebuffer instead of the cleared WebGL canvas", async () => {

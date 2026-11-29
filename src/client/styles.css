@@ -162,6 +162,7 @@ code { font-size: .92em; }
 .player-chrome-hidden .player-stage { width: 100%; max-width: none; }
 #game { width: 100%; height: 100%; min-height: 0; }
 #game:empty { display: none; }
+.player-rewind { position: absolute; top: 14px; right: 14px; z-index: 10; padding: 6px 10px; border-radius: 5px; color: #fff; background: rgba(0,0,0,.8); font-size: 12px; pointer-events: none; }
 #game .ejs_menu_bar,
 #game .ejs_menu_bar_hidden { opacity: 1 !important; pointer-events: auto !important; transform: none !important; }
 .player-overlay { position: absolute; inset: 0; z-index: 10; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 40px; background: radial-gradient(circle, #1b1e24, #07080b 69%); }
@@ -169,15 +170,12 @@ code { font-size: .92em; }
 .player-overlay h1 { max-width: 780px; margin: 10px 0; font-size: clamp(32px, 5vw, 58px); line-height: 1; letter-spacing: -.04em; }
 .player-overlay > p { color: var(--muted); }
 .player-error .stream-button, .player-error .primary-button { margin-top: 22px; }
-.pause-overlay { position: absolute; z-index: 20; inset: 0; padding: 40px; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; background: rgba(5,6,9,.84); backdrop-filter: blur(14px); }
+.pause-overlay { position: absolute; z-index: 20; inset: 0; padding: 20px clamp(16px, 5vw, 40px); display: flex; flex-direction: column; align-items: center; justify-content: safe center; overflow: auto; text-align: center; background: rgba(5,6,9,.84); backdrop-filter: blur(14px); }
 .pause-overlay h1 { margin: 10px 0 8px; font-size: clamp(38px, 6vw, 70px); line-height: .95; letter-spacing: -.05em; }
 .pause-overlay > p:not(.eyebrow) { max-width: 560px; color: #b0b2b9; line-height: 1.5; }
 .pause-actions { margin-top: 22px; display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
 .pause-message { padding: 10px 14px; border-radius: 6px; background: rgba(255,255,255,.08); color: #f0f1f3 !important; font-size: 12px; }
 .pause-saved-states { width: min(920px, 100%); margin-top: 26px; text-align: left; }
-.pause-saved-states-heading { margin-bottom: 10px; display: flex; align-items: baseline; justify-content: space-between; gap: 16px; }
-.pause-saved-states-heading strong { font-size: 15px; }
-.pause-saved-states-heading span { color: #9497a0; font-size: 10px; }
 .pause-saved-states-row { display: flex; gap: 11px; overflow-x: auto; padding: 2px 2px 12px; scroll-snap-type: x proximity; }
 .pause-saved-state { flex: 0 0 190px; padding: 0 0 10px; overflow: hidden; border: 1px solid rgba(255,255,255,.14); border-radius: 7px; background: rgba(255,255,255,.06); color: #fff; text-align: left; cursor: pointer; scroll-snap-align: start; }
 .pause-saved-state:hover, .pause-saved-state:focus-visible { border-color: rgba(255,255,255,.55); background: rgba(255,255,255,.12); outline: 2px solid var(--accent); outline-offset: 2px; }

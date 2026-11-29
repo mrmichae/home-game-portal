@@ -89,6 +89,8 @@ export interface GameDetail extends GameSummary {
   artworkSourceUrl: string;
 }
 
+export const SAVED_STATE_LIMIT = 10;
+
 export interface SavedState {
   id: string;
   label: string | null;

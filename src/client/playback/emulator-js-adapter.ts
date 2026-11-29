@@ -1,10 +1,12 @@
-import { WEB_CHECKPOINT_COMPATIBILITY, type ControllerPresetKey, type LaunchManifest, type PlatformKey, type WebCoreKey } from "../../domain/types";
+import { WEB_CHECKPOINT_COMPATIBILITY, type ControllerPresetKey, type LaunchManifest, type PlatformKey, type ResumeCheckpoint, type WebCoreKey } from "../../domain/types";
 import { ResumeCoordinator, type RestoreResult, type ResumableGameManager } from "./resume-coordinator";
 
 type SaveStatus = "idle" | "loaded" | "fresh" | "syncing" | "saved" | "error";
 const emulatorJsAssetVersion = WEB_CHECKPOINT_COMPATIBILITY.runtimeVersion;
 // UI-only patches must invalidate the bundle cache without invalidating checkpoints.
 const emulatorJsUiVersion = `${emulatorJsAssetVersion}-mobile.1`;
+const emulatorJsLoaderVersion = `${emulatorJsAssetVersion}-rewind.1`;
+const emulatorJsRewindInput = 28;
 
 export interface PlaybackCallbacks {
   onReady: () => void;
@@ -24,7 +26,8 @@ interface EmulatorGameManager {
   getFrameNum?: () => number;
   loadState?: (state: Uint8Array) => void;
   restart?: () => void;
-  screenshot?: () => Promise<Uint8Array>;
+  functions?: { screenshot?: () => void };
+  simulateInput?: (player: number, input: number, pressed: number) => void;
 }
 
 interface ThumbnailCanvas {
@@ -32,7 +35,7 @@ interface ThumbnailCanvas {
 }
 
 export async function captureEmulatorThumbnail(
-  gameManager: EmulatorGameManager,
+  gameManager: { screenshot?: () => Promise<Uint8Array> },
   canvas: ThumbnailCanvas | null,
 ): Promise<Blob | null> {
   if (gameManager.screenshot) {
@@ -48,6 +51,23 @@ export async function captureEmulatorThumbnail(
   return canvas
     ? new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/webp", 0.82))
     : null;
+}
+
+async function readNativeScreenshot(emulator: NonNullable<EmulatorWindow["EJS_emulator"]>): Promise<Uint8Array> {
+  const commands = emulator.gameManager?.functions;
+  const fs = emulator.Module?.FS;
+  if (!commands?.screenshot || !fs) return new Uint8Array();
+  const file = "/screenshot.png";
+  try { fs.unlink(file); } catch { /* The first screenshot has no previous file. */ }
+  commands.screenshot();
+  // The core services its screenshot request on a running frame. Bound the
+  // poll here because the bundled screenshot() waits indefinitely.
+  const deadline = performance.now() + 300;
+  do {
+    try { return fs.readFile(file); } catch { /* The core is still rendering. */ }
+    await new Promise((resolve) => window.setTimeout(resolve, 12));
+  } while (performance.now() < deadline && !emulator.paused);
+  return new Uint8Array();
 }
 
 interface EmulatorWindow extends Window {
@@ -79,12 +99,16 @@ interface EmulatorWindow extends Window {
   EJS_onSaveState?: unknown;
   EJS_onExit?: () => void;
   EJS_emulator?: {
-    Module?: { AL?: { currentCtx?: { audioCtx?: { state: string; resume: () => Promise<void> } } } };
+    Module?: {
+      AL?: { currentCtx?: { audioCtx?: { state: string; resume: () => Promise<void> } } };
+      FS?: { unlink(path: string): void; readFile(path: string): Uint8Array };
+    };
     callEvent?: (event: string) => void;
     gameManager?: EmulatorGameManager;
     pause?: () => void;
     play?: () => void;
     paused?: boolean;
+    rewindEnabled?: boolean;
   };
   EJS_Runtime?: (options?: RuntimeOptions) => unknown;
 }
@@ -253,17 +277,64 @@ export class PlaybackExitCoordinator {
 export class EmulatorJsPlaybackAdapter implements PlaybackAdapter {
   private saveCurrentState: (() => Promise<void>) | null = null;
   private readonly resumeCoordinator = new ResumeCoordinator();
+  private rewindManager: EmulatorGameManager | undefined;
+  private playbackSignal: AbortSignal | undefined;
+  private pausePreview: Blob | null = null;
 
   save(): Promise<void> {
+    this.setRewinding(false);
     return this.saveCurrentState?.() ?? Promise.reject(new Error("The game is not ready to save."));
   }
 
   pause(): void {
+    this.setRewinding(false);
     (window as EmulatorWindow).EJS_emulator?.pause?.();
   }
 
+  async pauseForSavedStates(): Promise<boolean> {
+    this.setRewinding(false);
+    const host = window as EmulatorWindow;
+    const emulator = host.EJS_emulator;
+    if (!emulator) return false;
+    const signal = this.playbackSignal;
+    const canvas = document.querySelector<HTMLCanvasElement>("#game canvas");
+    const preview = emulator.paused ? null : await captureEmulatorThumbnail(
+      { screenshot: () => readNativeScreenshot(emulator) }, canvas,
+    ).catch(() => null);
+    if (signal?.aborted || host.EJS_emulator !== emulator) return false;
+    this.pausePreview = preview;
+    this.pause();
+    return true;
+  }
+
   resume(): void {
+    this.pausePreview = null;
     (window as EmulatorWindow).EJS_emulator?.play?.();
+  }
+
+  async loadSavedState(checkpoint: ResumeCheckpoint): Promise<void> {
+    const host = window as EmulatorWindow;
+    const emulator = host.EJS_emulator;
+    const manager = resumableGameManager(emulator?.gameManager);
+    if (!manager || !emulator?.paused || !emulator.play || !emulator.pause) {
+      throw new Error("Pause the game before loading a saved state.");
+    }
+    const signal = this.playbackSignal;
+    await this.resumeCoordinator.restoreInPlace(checkpoint, manager, () => emulator.play?.(), () => emulator.pause?.(),
+      () => signal?.aborted === true || host.EJS_emulator !== emulator);
+  }
+
+  setRewinding(held: boolean): boolean {
+    const emulator = (window as EmulatorWindow).EJS_emulator;
+    const manager = held && emulator?.rewindEnabled && !emulator.paused && emulator.gameManager?.simulateInput
+      ? emulator.gameManager
+      : undefined;
+    if (manager !== this.rewindManager) {
+      this.rewindManager?.simulateInput?.(0, emulatorJsRewindInput, 0);
+      manager?.simulateInput?.(0, emulatorJsRewindInput, 1);
+      this.rewindManager = manager;
+    }
+    return Boolean(manager);
   }
 
   async captureSavedState(): Promise<{ state: Uint8Array; capturedFrame: number; thumbnail: Blob | null }> {
@@ -275,9 +346,7 @@ export class EmulatorJsPlaybackAdapter implements PlaybackAdapter {
     if (!state.byteLength || !Number.isSafeInteger(capturedFrame) || capturedFrame < 0) {
       throw new Error("The game did not provide a valid saved state.");
     }
-    const canvas = document.querySelector<HTMLCanvasElement>("#game canvas");
-    const thumbnail = await captureEmulatorThumbnail(emulatorGameManager ?? {}, canvas);
-    return { state, capturedFrame, thumbnail };
+    return { state, capturedFrame, thumbnail: this.pausePreview };
   }
 
   mount(manifest: LaunchManifest, callbacks: PlaybackCallbacks): () => void {
@@ -292,6 +361,7 @@ export class EmulatorJsPlaybackAdapter implements PlaybackAdapter {
     }, manifest.playbackProfile.core);
     const exitCoordinator = new PlaybackExitCoordinator(callbacks.onExit);
     const startupRequest = new AbortController();
+    this.playbackSignal = startupRequest.signal;
     const gameFilePromise = fetchGameFile(manifest.gameUrl, startupRequest.signal, manifest.platform);
     let running = false;
     let failed = false;
@@ -332,7 +402,7 @@ export class EmulatorJsPlaybackAdapter implements PlaybackAdapter {
     disableImplicitStartupState(host);
     host.EJS_defaultOptions = { "save-state-location": "browser" };
     host.EJS_defaultControls = controllerMappingFor(manifest.controllerPreset, manifest.platform);
-    host.EJS_hideSettings = ["core", "change-core", "save-state-location"];
+    host.EJS_hideSettings = ["core", "change-core", "save-state-location", "rewindEnabled", "rewind-granularity"];
     host.EJS_Buttons = { netplay: false, settings: false, exitEmulation: false };
     host.EJS_ready = callbacks.onReady;
     host.EJS_onGameStart = createCheckpointGatedStartHandler({
@@ -421,7 +491,7 @@ export class EmulatorJsPlaybackAdapter implements PlaybackAdapter {
     runtimeScript.src = `${runtimeProfile.scriptPath}?v=${emulatorJsAssetVersion}`;
     runtimeScript.dataset.ejsRuntime = "true";
     const loaderScript = document.createElement("script");
-    loaderScript.src = `/emulatorjs/loader.js?v=${emulatorJsAssetVersion}`;
+    loaderScript.src = `/emulatorjs/loader.js?v=${emulatorJsLoaderVersion}`;
     loaderScript.dataset.ejsLoader = "true";
     loaderScript.onerror = () => reportError("The game player could not be loaded.");
     let wrappedRuntime: EmulatorWindow["EJS_Runtime"];
@@ -464,6 +534,8 @@ export class EmulatorJsPlaybackAdapter implements PlaybackAdapter {
 
     return () => {
       disposed = true;
+      this.pausePreview = null;
+      this.setRewinding(false);
       startupRequest.abort();
       this.saveCurrentState = null;
       window.clearTimeout(timeout);

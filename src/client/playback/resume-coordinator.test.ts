@@ -30,6 +30,24 @@ const resumePlan = {
 };
 
 describe("Resume Coordinator module interface", () => {
+  it("rolls a failed in-place load back to the paused game without verifying the selected state", async () => {
+    const transport: CheckpointTransport = {
+      capture: vi.fn(), fetchState: vi.fn(async () => new Uint8Array([2])), verify: vi.fn(), reject: vi.fn(),
+    };
+    const loadState = vi.fn();
+    const manager = { getState: () => new Uint8Array([1]), getFrameNum: () => 10, loadState };
+    const play = vi.fn();
+    const pause = vi.fn();
+    const coordinator = new ResumeCoordinator(transport, (callback) => { callback(0); return 0; }, 2);
+
+    await expect(coordinator.restoreInPlace(resumePlan.checkpoints[0], manager, play, pause, () => false))
+      .rejects.toThrow("returned to where you paused");
+    expect(play).toHaveBeenCalledOnce();
+    expect(pause).toHaveBeenCalledOnce();
+    expect(loadState.mock.calls).toEqual([[new Uint8Array([2])], [new Uint8Array([1])]]);
+    expect(transport.verify).not.toHaveBeenCalled();
+  });
+
   it("keeps a durable saved state when restoration fails", async () => {
     const rejected: string[] = [];
     const coordinator = new ResumeCoordinator({

@@ -20,7 +20,7 @@ import { PlaybackGrants, type PlaybackGrant } from "./playback-grants.js";
 import { NATIVE_CHECKPOINT_COMPATIBILITY } from "../domain/types.js";
 import type { CheckpointContext } from "./checkpoint-store.js";
 import { PairingRateLimiter } from "./pairing-rate-limiter.js";
-import { SavedStateStore } from "./saved-state-store.js";
+import { SavedStateConflictError, SavedStateStore } from "./saved-state-store.js";
 
 const PORTAL_SERVER_VERSION = "0.1.0";
 const NATIVE_API_VERSION = "1";
@@ -763,7 +763,7 @@ export function createPortalApplication(config: AppConfig, dependencies: PortalA
 
   app.post(
     "/api/games/:gameId/saved-states",
-    express.raw({ type: "application/octet-stream", limit: "12mb" }),
+    express.raw({ type: "application/octet-stream", limit: "14mb" }),
     async (request, response, next) => {
       try {
         const playerKey = playerKeyFor(request);
@@ -771,12 +771,25 @@ export function createPortalApplication(config: AppConfig, dependencies: PortalA
         const context = playbackResolver.resolveCheckpointSession(sessionId, request.params.gameId, playerKey);
         if (!context) return response.status(409).json({ message: "This playback session can no longer create a saved state." });
         if (!Buffer.isBuffer(request.body)) return response.status(415).json({ message: "Saved-state data was not understood." });
-        const capturedFrame = Number.parseInt(String(request.headers["x-captured-frame"] ?? ""), 10);
-        const savedState = await savedStateStore.create(context, request.body, capturedFrame);
-        return response.status(201).json({ savedState });
+        const capturedFrame = Number(request.get("X-Captured-Frame") ?? NaN);
+        const stateSize = Number(request.get("X-State-Byte-Length") ?? request.body.byteLength);
+        const thumbnailType = request.get("X-Thumbnail-Content-Type");
+        const thumbnailSize = request.body.byteLength - stateSize;
+        if (!Number.isSafeInteger(capturedFrame) || capturedFrame < 0
+          || !Number.isSafeInteger(stateSize) || stateSize <= 0 || stateSize > 12 * 1024 * 1024
+          || thumbnailSize < 0 || thumbnailSize > 2 * 1024 * 1024
+          || (thumbnailType ? thumbnailSize === 0 || !["image/png", "image/webp", "image/jpeg"].includes(thumbnailType) : thumbnailSize !== 0)) {
+          return response.status(400).json({ message: "Saved-state capture data is invalid." });
+        }
+        const replaceId = typeof request.query.replace === "string" ? request.query.replace : undefined;
+        if (request.query.replace !== undefined && !replaceId) {
+          return response.status(400).json({ message: "Choose a saved state to overwrite." });
+        }
+        const thumbnail = thumbnailType ? { data: request.body.subarray(stateSize), contentType: thumbnailType } : undefined;
+        const savedState = await savedStateStore.save(context, request.body.subarray(0, stateSize), capturedFrame, { replaceId, thumbnail });
+        return response.status(replaceId ? 200 : 201).json({ savedState });
       } catch (error) {
-        const message = error instanceof Error ? error.message : "The saved state could not be created.";
-        if (message.startsWith("Delete a saved state")) return response.status(409).json({ message });
+        if (error instanceof SavedStateConflictError) return response.status(409).json({ message: error.message });
         return next(error);
       }
     },

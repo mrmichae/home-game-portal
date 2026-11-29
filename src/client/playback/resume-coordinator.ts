@@ -91,6 +91,39 @@ export class ResumeCoordinator {
     return { status: "fresh" };
   }
 
+  async restoreInPlace(
+    checkpoint: ResumeCheckpoint,
+    gameManager: ResumableGameManager,
+    play: () => void,
+    pause: () => void,
+    isCancelled: () => boolean,
+  ): Promise<void> {
+    const state = await this.transport.fetchState(checkpoint);
+    if (isCancelled()) return;
+    if (!state.byteLength) throw new Error("Saved-state data is empty.");
+    const previous = gameManager.getState().slice();
+    if (!previous.byteLength) throw new Error("The current game could not be backed up for loading.");
+    let observedFrame: number;
+    try {
+      gameManager.loadState(state);
+      play();
+      const progress = await this.waitForCoreProgress(gameManager, isCancelled);
+      if (isCancelled()) return;
+      if (progress === null) throw new Error("The emulator stopped advancing after loading the saved state.");
+      observedFrame = progress;
+    } catch (error) {
+      if (isCancelled()) return;
+      pause();
+      try {
+        gameManager.loadState(previous);
+      } catch (rollbackError) {
+        throw new Error("The saved state failed to load, and the live game could not be restored.", { cause: rollbackError });
+      }
+      throw new Error("The saved state failed to load. The game returned to where you paused.", { cause: error });
+    }
+    await this.transport.verify(checkpoint, observedFrame).catch(() => undefined);
+  }
+
   private async restartCore(
     gameManager: ResumableGameManager,
     isCancelled: () => boolean,
