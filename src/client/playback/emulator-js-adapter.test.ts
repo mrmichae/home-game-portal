@@ -2,7 +2,9 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
+  EmulatorJsPlaybackAdapter,
   PlaybackExitCoordinator,
+  captureEmulatorThumbnail,
   controllerMappingFor,
   createCheckpointGatedStartHandler,
   disableImplicitCoreRestart,
@@ -13,6 +15,58 @@ import {
   resolveFceummRuntimeFile,
   selectRuntimeProfile,
 } from "./emulator-js-adapter";
+
+describe("browser rewind", () => {
+  it("sends one press per hold, releases before pause, and ignores holds while paused", () => {
+    const simulateInput = vi.fn();
+    const pause = vi.fn();
+    const emulator = { rewindEnabled: true, paused: false, pause, gameManager: { simulateInput } };
+    vi.stubGlobal("window", { EJS_emulator: emulator });
+    try {
+      const adapter = new EmulatorJsPlaybackAdapter();
+      expect(adapter.setRewinding(true)).toBe(true);
+      expect(adapter.setRewinding(true)).toBe(true);
+      adapter.pause();
+      emulator.paused = true;
+      expect(adapter.setRewinding(true)).toBe(false);
+      emulator.paused = false;
+      expect(adapter.setRewinding(true)).toBe(true);
+      expect(adapter.setRewinding(false)).toBe(false);
+      expect(simulateInput.mock.calls).toEqual([[0, 28, 1], [0, 28, 0], [0, 28, 1], [0, 28, 0]]);
+      expect(simulateInput.mock.invocationCallOrder[1]).toBeLessThan(pause.mock.invocationCallOrder[0]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("saved-state thumbnails", () => {
+  it("uses the emulator framebuffer instead of the cleared WebGL canvas", async () => {
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+    const screenshot = vi.fn(async () => png);
+    const blankCanvas = {
+      toBlob: (callback: BlobCallback) => callback(new Blob([new Uint8Array(32)], { type: "image/webp" })),
+    };
+
+    const thumbnail = await captureEmulatorThumbnail({ screenshot }, blankCanvas);
+
+    expect(screenshot).toHaveBeenCalledOnce();
+    expect(thumbnail?.type).toBe("image/png");
+    expect(new Uint8Array(await thumbnail!.arrayBuffer())).toEqual(png);
+  });
+
+  it("falls back to the canvas when the emulator cannot capture a framebuffer", async () => {
+    const webp = new Blob([new Uint8Array([4, 5, 6])], { type: "image/webp" });
+    const canvas = { toBlob: (callback: BlobCallback) => callback(webp) };
+    const consoleWarning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    const thumbnail = await captureEmulatorThumbnail({ screenshot: async () => { throw new Error("unsupported"); } }, canvas);
+
+    expect(thumbnail).toBe(webp);
+    expect(consoleWarning).toHaveBeenCalledOnce();
+    consoleWarning.mockRestore();
+  });
+});
 
 describe("FCEUmm runtime asset resolution", () => {
   it("bypasses an invalid archive-worker result for the WebAssembly binary", () => {

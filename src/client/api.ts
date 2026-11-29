@@ -87,20 +87,20 @@ export const api = {
       body: JSON.stringify(savedStateId ? { savedStateId } : {}),
     }),
   savedStates: (gameId: string) => request<{ savedStates: SavedState[] }>(`/api/games/${gameId}/saved-states`),
-  createSavedState: async (captureUrl: string, state: Uint8Array, capturedFrame: number, thumbnail: Blob | null) => {
-    const result = await request<{ savedState: SavedState }>(captureUrl, {
+  captureSavedState: (captureUrl: string, state: Uint8Array, capturedFrame: number, thumbnail: Blob | null, replaceId?: string) => {
+    const image = thumbnail && thumbnail.size > 0 && thumbnail.size <= 2 * 1024 * 1024
+      && ["image/png", "image/webp", "image/jpeg"].includes(thumbnail.type) ? thumbnail : null;
+    const bytes = state.slice().buffer as ArrayBuffer;
+    const url = replaceId ? `${captureUrl}&replace=${encodeURIComponent(replaceId)}` : captureUrl;
+    return request<{ savedState: SavedState }>(url, {
       method: "POST",
-      headers: { "Content-Type": "application/octet-stream", "X-Captured-Frame": String(capturedFrame) },
-      body: state.slice().buffer as ArrayBuffer,
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-Captured-Frame": String(capturedFrame),
+        ...(image ? { "X-State-Byte-Length": String(state.byteLength), "X-Thumbnail-Content-Type": image.type } : {}),
+      },
+      body: image ? new Blob([bytes, image]) : bytes,
     });
-    if (thumbnail) {
-      await request<{ savedState: SavedState }>(`${captureUrl.split("?")[0]}/${result.savedState.id}/thumbnail`, {
-        method: "PUT",
-        headers: { "Content-Type": thumbnail.type || "image/webp" },
-        body: thumbnail,
-      }).catch(() => undefined);
-    }
-    return result.savedState;
   },
   renameSavedState: (gameId: string, savedStateId: string, label: string) =>
     request<{ savedState: SavedState }>(`/api/games/${gameId}/saved-states/${savedStateId}`, {

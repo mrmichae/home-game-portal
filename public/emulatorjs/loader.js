@@ -147,7 +147,23 @@
         }
     }
 
-    window.EJS_emulator = new EmulatorJS(EJS_player, config);
+    class PortalEmulator extends EmulatorJS {
+        preGetSetting(key) {
+            if (key === "rewindEnabled") return "enabled";
+            return super.preGetSetting(key);
+        }
+
+        downloadFiles() {
+            // RetroArch sizes its compressed history in megabytes, not seconds.
+            this.retroarchOpts = [
+                ...(this.retroarchOpts || []).filter(option => option.name !== "rewind_buffer_size"),
+                { name: "rewind_buffer_size", default: "20", isString: false }
+            ];
+            return super.downloadFiles();
+        }
+    }
+
+    window.EJS_emulator = new PortalEmulator(EJS_player, config);
     window.EJS_adBlocked = (url, del) => window.EJS_emulator.adBlocked(url, del);
     if (typeof window.EJS_ready === "function") {
         window.EJS_emulator.on("ready", window.EJS_ready);

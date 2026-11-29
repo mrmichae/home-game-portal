@@ -1,12 +1,18 @@
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { SavedState } from "../domain/types.js";
+import { SAVED_STATE_LIMIT, type SavedState } from "../domain/types.js";
 import { checkpointFormatKey, type CheckpointContext } from "./checkpoint-store.js";
 import type { PortalDatabase } from "./database.js";
 import { resolveLibraryPath } from "./path-security.js";
 
-const MAX_SAVED_STATES_PER_GAME = 10;
+interface SavedStateCapture {
+  replaceId?: string;
+  thumbnail?: { data: Buffer; contentType: string };
+  capturedAt?: Date;
+}
+
+export class SavedStateConflictError extends Error {}
 
 interface SavedStateRow {
   id: string;
@@ -25,7 +31,7 @@ export class SavedStateStore {
   constructor(
     private readonly savesRoot: string,
     private readonly database: PortalDatabase,
-    private readonly maximumPerGame = MAX_SAVED_STATES_PER_GAME,
+    private readonly maximumPerGame = SAVED_STATE_LIMIT,
   ) {}
 
   list(context: CheckpointContext): SavedState[] {
@@ -43,39 +49,70 @@ export class SavedStateStore {
     return row ? this.toSavedState(row, context) : null;
   }
 
-  async create(context: CheckpointContext, data: Buffer, capturedFrame: number, capturedAt = new Date()): Promise<SavedState> {
+  async save(context: CheckpointContext, data: Buffer, capturedFrame: number, capture: SavedStateCapture = {}): Promise<SavedState> {
     if (!data.byteLength) throw new Error("Saved state is empty.");
     if (!Number.isSafeInteger(capturedFrame) || capturedFrame < 0) throw new Error("Captured frame is invalid.");
-    if (this.list(context).length >= this.maximumPerGame) {
-      throw new Error(`Delete a saved state before creating another. Each game can keep ${this.maximumPerGame}.`);
+    const prior = capture.replaceId ? this.findRow(capture.replaceId, context) : null;
+    if (capture.replaceId && !prior) {
+      throw new SavedStateConflictError("That saved state is unavailable to overwrite.");
     }
-    this.assertContext(context);
-    const id = randomBytes(18).toString("base64url");
+    const createdAt = (capture.capturedAt ?? new Date()).toISOString();
+    const revision = randomBytes(18).toString("base64url");
+    const id = prior?.id ?? revision;
     const relativeDirectory = path.posix.join(context.playerKey, context.gameId, "saved-states");
-    const relativePath = path.posix.join(relativeDirectory, `${id}.state`);
+    const relativePath = path.posix.join(relativeDirectory, `${revision}.state`);
+    const thumbnailPath = capture.thumbnail ? path.posix.join(relativeDirectory, `${revision}.preview`) : null;
     const directory = resolveLibraryPath(this.savesRoot, relativeDirectory);
     const destination = resolveLibraryPath(this.savesRoot, relativePath);
+    const thumbnailDestination = thumbnailPath ? resolveLibraryPath(this.savesRoot, thumbnailPath) : null;
+    const checksum = createHash("sha256").update(data).digest("hex");
     await mkdir(directory, { recursive: true });
-    const temporary = `${destination}.${randomBytes(6).toString("hex")}.tmp`;
-    await writeFile(temporary, data, { flag: "wx" });
-    await rename(temporary, destination);
-    const createdAt = capturedAt.toISOString();
     try {
-      this.database.prepare(
-        `INSERT INTO manual_saved_states(
-           id, edition_id, player_key, format_key, rom_content_hash, relative_path,
-           byte_size, state_sha256, captured_frame, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        id, context.editionId, context.playerKey, checkpointFormatKey(context.compatibility),
-        context.romContentHash, relativePath, data.byteLength,
-        createHash("sha256").update(data).digest("hex"), capturedFrame, createdAt, createdAt,
-      );
+      await writeFile(destination, data, { flag: "wx" });
+      if (thumbnailDestination && capture.thumbnail) await writeFile(thumbnailDestination, capture.thumbnail.data, { flag: "wx" });
+      // Publish both files together after the writes succeed. The old slot remains
+      // readable until its database row points at the new generation.
+      this.assertContext(context);
+      if (prior) {
+        const result = this.database.prepare(
+          `UPDATE manual_saved_states SET relative_path = ?, byte_size = ?, state_sha256 = ?,
+             captured_frame = ?, created_at = ?, updated_at = ?, thumbnail_relative_path = ?, thumbnail_content_type = ?
+           WHERE id = ? AND relative_path = ? AND thumbnail_relative_path IS ?`,
+        ).run(relativePath, data.byteLength, checksum, capturedFrame, createdAt, createdAt,
+          thumbnailPath, capture.thumbnail?.contentType ?? null, id, prior.relative_path, prior.thumbnail_relative_path);
+        if (!result.changes) throw new SavedStateConflictError("That saved state changed. Reopen the picker and try again.");
+      } else {
+        if (this.list(context).length >= this.maximumPerGame) {
+          throw new SavedStateConflictError(`Each game can keep ${this.maximumPerGame} saved states. Overwrite or delete a slot to make room.`);
+        }
+        this.database.prepare(
+          `INSERT INTO manual_saved_states(
+             id, edition_id, player_key, format_key, rom_content_hash, relative_path,
+             byte_size, state_sha256, captured_frame, created_at, updated_at,
+             thumbnail_relative_path, thumbnail_content_type
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(id, context.editionId, context.playerKey, checkpointFormatKey(context.compatibility),
+          context.romContentHash, relativePath, data.byteLength, checksum, capturedFrame, createdAt, createdAt,
+          thumbnailPath, capture.thumbnail?.contentType ?? null);
+      }
     } catch (error) {
-      await removeFile(destination);
+      await this.removeCaptureFiles(relativePath, thumbnailPath);
       throw error;
     }
-    return this.find(id, context)!;
+    const savedState = this.find(id, context)!;
+    if (prior) await this.removeCaptureFiles(prior.relative_path, prior.thumbnail_relative_path);
+    return savedState;
+  }
+
+  private async removeCaptureFiles(...paths: Array<string | null>): Promise<void> {
+    await Promise.all(paths.map(async (relativePath) => {
+      if (!relativePath) return;
+      try {
+        await removeFile(resolveLibraryPath(this.savesRoot, relativePath));
+      } catch (error) {
+        console.warn("Could not remove an unreferenced saved-state file.", error);
+      }
+    }));
   }
 
   async readState(savedStateId: string, context: CheckpointContext): Promise<Buffer | null> {
@@ -95,16 +132,22 @@ export class SavedStateStore {
     const row = this.findRow(savedStateId, context);
     if (!row) throw new Error("Saved state is unavailable.");
     const extension = contentType === "image/webp" ? "webp" : contentType === "image/jpeg" ? "jpg" : "png";
-    const relativePath = path.posix.join(context.playerKey, context.gameId, "saved-states", `${savedStateId}.${extension}`);
+    const relativePath = path.posix.join(context.playerKey, context.gameId, "saved-states", `${randomBytes(18).toString("base64url")}.${extension}`);
     const destination = resolveLibraryPath(this.savesRoot, relativePath);
     const temporary = `${destination}.${randomBytes(6).toString("hex")}.tmp`;
     await writeFile(temporary, data, { flag: "wx" });
     await rename(temporary, destination);
-    if (row.thumbnail_relative_path && row.thumbnail_relative_path !== relativePath) await removeFile(resolveLibraryPath(this.savesRoot, row.thumbnail_relative_path));
-    this.database.prepare(
-      `UPDATE manual_saved_states SET thumbnail_relative_path = ?, thumbnail_content_type = ?, updated_at = ? WHERE id = ?`,
-    ).run(relativePath, contentType, new Date().toISOString(), savedStateId);
-    return this.find(savedStateId, context)!;
+    const result = this.database.prepare(
+      `UPDATE manual_saved_states SET thumbnail_relative_path = ?, thumbnail_content_type = ?, updated_at = ?
+       WHERE id = ? AND relative_path = ? AND thumbnail_relative_path IS ?`,
+    ).run(relativePath, contentType, new Date().toISOString(), savedStateId, row.relative_path, row.thumbnail_relative_path);
+    if (!result.changes) {
+      await this.removeCaptureFiles(relativePath);
+      throw new SavedStateConflictError("That saved state changed before its screenshot could be attached.");
+    }
+    const savedState = this.find(savedStateId, context)!;
+    await this.removeCaptureFiles(row.thumbnail_relative_path);
+    return savedState;
   }
 
   async readThumbnail(savedStateId: string, context: CheckpointContext): Promise<{ data: Buffer; contentType: string } | null> {
@@ -162,7 +205,9 @@ export class SavedStateStore {
       label: row.label,
       capturedFrame: row.captured_frame,
       createdAt: row.created_at,
-      thumbnailUrl: row.thumbnail_relative_path ? `/api/games/${context.gameId}/saved-states/${row.id}/thumbnail?${query}` : null,
+      thumbnailUrl: row.thumbnail_relative_path
+        ? `/api/games/${context.gameId}/saved-states/${row.id}/thumbnail?${query}&v=${encodeURIComponent(path.posix.basename(row.thumbnail_relative_path))}`
+        : null,
     };
   }
 }
