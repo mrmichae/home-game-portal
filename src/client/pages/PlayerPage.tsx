@@ -6,7 +6,7 @@ import { api } from "../api";
 import { Spinner } from "../components";
 import { gameplayChromeVisibility, isDeliberateVerticalSwipe, isDeliberateVerticalWheel, type GesturePoint } from "../gameplay-chrome";
 import { EmulatorJsPlaybackAdapter } from "../playback/emulator-js-adapter";
-import { advanceSavedStateShortcut, type ShortcutHoldState } from "../playback/saved-state-shortcut";
+import { advanceSavedStateShortcut, readSavedStatePickerInput, type ShortcutHoldState } from "../playback/saved-state-shortcut";
 
 type PlayerStatus = "preparing" | "loading" | "running" | "error";
 type SaveStatus = "idle" | "loaded" | "fresh" | "syncing" | "saved" | "error";
@@ -301,30 +301,26 @@ export function PlayerPage(): React.JSX.Element {
         .filter((element) => !element.hasAttribute("disabled") && element.offsetParent !== null);
       if (!targets.length) return;
       const current = targets.indexOf(document.activeElement as HTMLElement);
-      targets[current < 0 ? 0 : (current + direction + targets.length) % targets.length]?.focus();
+      const next = targets[current < 0 ? 0 : (current + direction + targets.length) % targets.length];
+      next.focus({ preventScroll: true });
+      next.scrollIntoView({ block: "nearest", inline: "nearest" });
     };
     const poll = () => {
       const gamepads = navigator.getGamepads?.() ?? [];
-      const gamepad = gamepads.find(Boolean);
       const now = performance.now();
       const shouldersHeld = gamepads.some((pad) => pad?.buttons[4]?.pressed && pad.buttons[5]?.pressed);
       const result = advanceSavedStateShortcut(shortcutHold.current, shouldersHeld, now);
       shortcutHold.current = result.state;
       if (!paused) {
         if (result.trigger) void pausePlayer();
-      } else if (paused) {
-        const confirm = Boolean(gamepad?.buttons[0]?.pressed);
+      } else {
+        const { confirm, direction } = readSavedStatePickerInput(gamepads);
         const active = document.activeElement;
         if (confirm && !confirmWasPressed && active instanceof HTMLButtonElement && picker.current?.contains(active)) active.click();
         confirmWasPressed = confirm;
-        if (gamepad && !confirm && now - lastMenuInputAt > 230) {
-          if (gamepad.buttons[14]?.pressed || gamepad.buttons[12]?.pressed || gamepad.axes[0] < -0.55 || gamepad.axes[1] < -0.55) {
-            moveMenuFocus(-1);
-            lastMenuInputAt = now;
-          } else if (gamepad.buttons[15]?.pressed || gamepad.buttons[13]?.pressed || gamepad.axes[0] > 0.55 || gamepad.axes[1] > 0.55) {
-            moveMenuFocus(1);
-            lastMenuInputAt = now;
-          }
+        if (direction && !confirm && now - lastMenuInputAt > 230) {
+          moveMenuFocus(direction);
+          lastMenuInputAt = now;
         }
       }
       const triggerHeld = gamepads.some((pad) => pad?.mapping === "standard"
